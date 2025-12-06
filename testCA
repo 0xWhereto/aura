@@ -1,0 +1,344 @@
+use anchor_lang::prelude::*;
+use anchor_spl::token::{self, Token, TokenAccount, Transfer};
+
+declare_id!("AuRa111111111111111111111111111111111111111");
+
+#[program]
+pub mod aura_reputation {
+    use super::*;
+
+    /// 1. Initialize the Global State (Set the Manager and Donation Vault)
+    pub fn initialize(ctx: Context<Initialize>) -> Result<()> {
+        let manager_config = &mut ctx.accounts.manager_config;
+        manager_config.manager = ctx.accounts.manager.key();
+        manager_config.total_donations = 0;
+        Ok(())
+    }
+
+    /// 2. Lock Tokens (User locks tokens for 1, 2, 4, 6, or 12 months)
+    pub fn lock_tokens(ctx: Context<LockTokens>, amount: u64, months: u8) -> Result<()> {
+        // Validation: Check valid duration
+        require!(
+            months == 1 || months == 2 || months == 4 || months == 6 || months == 12,
+            AuraError::InvalidDuration
+        );
+
+        let user_lock = &mut ctx.accounts.user_lock_state;
+        
+        // Ensure user doesn't already have a lock (Simplification for MVP)
+        // If you want multiple locks per user, you'd need a different seed strategy
+        require!(user_lock.amount_locked == 0, AuraError::LockAlreadyActive);
+
+        let clock = Clock::get()?;
+        let seconds_in_month: i64 = 30 * 24 * 60 * 60; // Approx 30 days
+        let duration_seconds = (months as i64) * seconds_in_month;
+        
+        // Update State
+        user_lock.amount_locked = amount;
+        user_lock.lock_duration_months = months;
+        user_lock.lock_end_timestamp = clock.unix_timestamp + duration_seconds;
+        user_lock.bump = ctx.bumps.user_lock_state;
+
+        // Transfer Tokens: User -> Lock Vault
+        let cpi_accounts = Transfer {
+            from: ctx.accounts.user_token_account.to_account_info(),
+            to: ctx.accounts.lock_vault.to_account_info(),
+            authority: ctx.accounts.user.to_account_info(),
+        };
+        let cpi_program = ctx.accounts.token_program.to_account_info();
+        let cpi_ctx = CpiContext::new(cpi_program, cpi_accounts);
+        token::transfer(cpi_ctx, amount)?;
+
+        // Emit Event for Backend
+        emit!(TokenLocked {
+            user: ctx.accounts.user.key(),
+            amount,
+            duration_months: months,
+            lock_end: user_lock.lock_end_timestamp,
+        });
+
+        Ok(())
+    }
+
+    /// 3. Donate Tokens (User sends tokens to Donation Vault, 50x multiplier logic on backend)
+    pub fn donate_tokens(ctx: Context<DonateTokens>, amount: u64) -> Result<()> {
+        require!(amount > 0, AuraError::InvalidAmount);
+
+        // Update Manager Config (Just for tracking stats on-chain)
+        let manager_config = &mut ctx.accounts.manager_config;
+        manager_config.total_donations += amount;
+
+        // Transfer Tokens: User -> Donation Vault
+        let cpi_accounts = Transfer {
+            from: ctx.accounts.user_token_account.to_account_info(),
+            to: ctx.accounts.donation_vault.to_account_info(),
+            authority: ctx.accounts.user.to_account_info(),
+        };
+        let cpi_program = ctx.accounts.token_program.to_account_info();
+        let cpi_ctx = CpiContext::new(cpi_program, cpi_accounts);
+        token::transfer(cpi_ctx, amount)?;
+
+        // Emit Event for Backend
+        emit!(TokenDonated {
+            user: ctx.accounts.user.key(),
+            amount,
+            timestamp: Clock::get()?.unix_timestamp,
+        });
+
+        Ok(())
+    }
+
+    /// 4. Withdraw Tokens (User claims back tokens after lock expires)
+    pub fn withdraw_tokens(ctx: Context<WithdrawTokens>) -> Result<()> {
+        let user_lock = &mut ctx.accounts.user_lock_state;
+        let clock = Clock::get()?;
+
+        // Validation
+        require!(user_lock.amount_locked > 0, AuraError::NoLockedTokens);
+        require!(clock.unix_timestamp >= user_lock.lock_end_timestamp, AuraError::LockNotExpired);
+
+        let amount = user_lock.amount_locked;
+
+        // Transfer Tokens: Lock Vault -> User
+        // We need seeds to sign for the PDA (Program Derived Address)
+        let seeds = &[
+            b"lock_vault".as_ref(),
+            &[ctx.bumps.lock_vault],
+        ];
+        let signer = &[&seeds[..]];
+
+        let cpi_accounts = Transfer {
+            from: ctx.accounts.lock_vault.to_account_info(),
+            to: ctx.accounts.user_token_account.to_account_info(),
+            authority: ctx.accounts.lock_vault.to_account_info(),
+        };
+        let cpi_program = ctx.accounts.token_program.to_account_info();
+        let cpi_ctx = CpiContext::new_with_signer(cpi_program, cpi_accounts, signer);
+        token::transfer(cpi_ctx, amount)?;
+
+        // Reset State
+        user_lock.amount_locked = 0;
+        user_lock.lock_end_timestamp = 0;
+        user_lock.lock_duration_months = 0;
+
+        emit!(TokenWithdrawn {
+            user: ctx.accounts.user.key(),
+            amount,
+        });
+
+        Ok(())
+    }
+
+    /// 5. Manager Claim Donations (Only Manager can call this)
+    pub fn manager_claim_donations(ctx: Context<ClaimDonations>) -> Result<()> {
+        // Security check is done in the Account struct constraints below (has_one = manager)
+        
+        let amount = ctx.accounts.donation_vault.amount;
+        require!(amount > 0, AuraError::NoDonationsToClaim);
+
+        // Transfer: Donation Vault -> Manager Wallet
+        let seeds = &[
+            b"donation_vault".as_ref(),
+            &[ctx.bumps.donation_vault],
+        ];
+        let signer = &[&seeds[..]];
+
+        let cpi_accounts = Transfer {
+            from: ctx.accounts.donation_vault.to_account_info(),
+            to: ctx.accounts.manager_destination.to_account_info(),
+            authority: ctx.accounts.donation_vault.to_account_info(),
+        };
+        let cpi_program = ctx.accounts.token_program.to_account_info();
+        let cpi_ctx = CpiContext::new_with_signer(cpi_program, cpi_accounts, signer);
+        token::transfer(cpi_ctx, amount)?;
+
+        Ok(())
+    }
+}
+
+// --- Account Contexts ---
+
+#[derive(Accounts)]
+pub struct Initialize<'info> {
+    #[account(
+        init, 
+        payer = user, 
+        space = 8 + 32 + 8, // Discriminator + Pubkey + u64
+        seeds = [b"manager_config"], 
+        bump
+    )]
+    pub manager_config: Account<'info, ManagerConfig>,
+    
+    #[account(mut)]
+    pub user: Signer<'info>, // The deployer/admin
+    /// CHECK: We are setting this as the manager
+    pub manager: UncheckedAccount<'info>,
+    
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct LockTokens<'info> {
+    #[account(
+        init_if_needed,
+        payer = user,
+        space = 8 + 8 + 8 + 1 + 1, // Disc + Amount + Time + Duration + Bump
+        seeds = [b"lock_state", user.key().as_ref()],
+        bump
+    )]
+    pub user_lock_state: Account<'info, UserLockState>,
+
+    #[account(mut)]
+    pub user: Signer<'info>,
+
+    #[account(mut)]
+    pub user_token_account: Account<'info, TokenAccount>,
+
+    #[account(
+        init_if_needed,
+        payer = user,
+        seeds = [b"lock_vault"],
+        bump,
+        token::mint = aura_mint,
+        token::authority = lock_vault,
+    )]
+    pub lock_vault: Account<'info, TokenAccount>,
+
+    pub aura_mint: Account<'info, token::Mint>,
+    pub token_program: Program<'info, Token>,
+    pub system_program: Program<'info, System>,
+    pub rent: Sysvar<'info, Rent>,
+}
+
+#[derive(Accounts)]
+pub struct DonateTokens<'info> {
+    #[account(mut)]
+    pub manager_config: Account<'info, ManagerConfig>,
+
+    #[account(mut)]
+    pub user: Signer<'info>,
+    
+    #[account(mut)]
+    pub user_token_account: Account<'info, TokenAccount>,
+
+    #[account(
+        init_if_needed,
+        payer = user,
+        seeds = [b"donation_vault"],
+        bump,
+        token::mint = aura_mint,
+        token::authority = donation_vault,
+    )]
+    pub donation_vault: Account<'info, TokenAccount>,
+
+    pub aura_mint: Account<'info, token::Mint>,
+    pub token_program: Program<'info, Token>,
+    pub system_program: Program<'info, System>,
+    pub rent: Sysvar<'info, Rent>,
+}
+
+#[derive(Accounts)]
+pub struct WithdrawTokens<'info> {
+    #[account(
+        mut,
+        seeds = [b"lock_state", user.key().as_ref()],
+        bump = user_lock_state.bump,
+        has_one = user // Only the user who owns this lock can withdraw
+    )]
+    pub user_lock_state: Account<'info, UserLockState>,
+
+    #[account(mut)]
+    pub user: Signer<'info>,
+
+    #[account(mut)]
+    pub user_token_account: Account<'info, TokenAccount>,
+
+    #[account(
+        mut,
+        seeds = [b"lock_vault"],
+        bump
+    )]
+    pub lock_vault: Account<'info, TokenAccount>,
+
+    pub token_program: Program<'info, Token>,
+}
+
+#[derive(Accounts)]
+pub struct ClaimDonations<'info> {
+    #[account(
+        has_one = manager // Enforces that signer is the manager
+    )]
+    pub manager_config: Account<'info, ManagerConfig>,
+
+    #[account(mut)]
+    pub manager: Signer<'info>,
+
+    #[account(mut)]
+    pub manager_destination: Account<'info, TokenAccount>,
+
+    #[account(
+        mut,
+        seeds = [b"donation_vault"],
+        bump
+    )]
+    pub donation_vault: Account<'info, TokenAccount>,
+
+    pub token_program: Program<'info, Token>,
+}
+
+// --- Data Structures ---
+
+#[account]
+pub struct ManagerConfig {
+    pub manager: Pubkey,
+    pub total_donations: u64,
+}
+
+#[account]
+pub struct UserLockState {
+    pub amount_locked: u64,      // 8 bytes
+    pub lock_end_timestamp: i64, // 8 bytes
+    pub lock_duration_months: u8,// 1 byte
+    pub bump: u8,                // 1 byte
+}
+
+// --- Events ---
+
+#[event]
+pub struct TokenLocked {
+    pub user: Pubkey,
+    pub amount: u64,
+    pub duration_months: u8,
+    pub lock_end: i64,
+}
+
+#[event]
+pub struct TokenDonated {
+    pub user: Pubkey,
+    pub amount: u64,
+    pub timestamp: i64,
+}
+
+#[event]
+pub struct TokenWithdrawn {
+    pub user: Pubkey,
+    pub amount: u64,
+}
+
+// --- Errors ---
+
+#[error_code]
+pub enum AuraError {
+    #[msg("Invalid lock duration. Must be 1, 2, 4, 6, or 12 months.")]
+    InvalidDuration,
+    #[msg("User already has an active lock.")]
+    LockAlreadyActive,
+    #[msg("Amount must be greater than zero.")]
+    InvalidAmount,
+    #[msg("No locked tokens found.")]
+    NoLockedTokens,
+    #[msg("Lock period has not expired yet.")]
+    LockNotExpired,
+    #[msg("No donations available to claim.")]
+    NoDonationsToClaim,
+}
